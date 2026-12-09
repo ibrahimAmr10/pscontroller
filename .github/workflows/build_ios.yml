@@ -1,0 +1,109 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          # ios_native/AppDelegate.swift targets the UIScene template
+          # (FlutterImplicitEngineDelegate), available from Flutter 3.38+ and the
+          # default from 3.41. Pinned so builds are reproducible.
+          flutter-version: 3.41.x
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      # The repo does not need to contain an ios/ folder (no Mac required).
+      # If it is missing, generate the iOS scaffold and restore our own
+      # pubspec.yaml and lib/ in case `flutter create` touched them.
+      - name: Generate iOS scaffold if missing
+        run: |
+          if [ ! -d ios ]; then
+            mkdir -p /tmp/backup
+            cp pubspec.yaml /tmp/backup/pubspec.yaml
+            cp -R lib /tmp/backup/lib
+            flutter create --platforms=ios --org com.psctl --project-name ps_controller .
+            cp /tmp/backup/pubspec.yaml pubspec.yaml
+            rm -rf lib
+            cp -R /tmp/backup/lib lib
+            rm -rf test
+          fi
+
+      # Native bridge (CoreHaptics + audio) lives in a single file so it is
+      # already part of the Xcode target (no project.pbxproj edits needed).
+      - name: Install native Swift bridge
+        run: |
+          if [ -f ios_native/AppDelegate.swift ]; then
+            cp ios_native/AppDelegate.swift ios/Runner/AppDelegate.swift
+          fi
+
+      - name: Patch Info.plist
+        run: |
+          PLIST=ios/Runner/Info.plist
+          PB=/usr/libexec/PlistBuddy
+
+          set_string() {
+            "$PB" -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            "$PB" -c "Add :$1 string $2" "$PLIST"
+          }
+
+          set_bool() {
+            "$PB" -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            "$PB" -c "Add :$1 bool $2" "$PLIST"
+          }
+
+          # Without this key Flutter is capped at 60 fps on ProMotion iPhones.
+          set_bool CADisableMinimumFrameDurationOnPhone true
+
+          set_string NSLocalNetworkUsageDescription "Needed to send controller input to your PC on the local network."
+          set_string NSMotionUsageDescription "Used for gyroscope steering in racing mode."
+          set_string CFBundleDisplayName "PS Controller"
+
+          for KEY in UISupportedInterfaceOrientations "UISupportedInterfaceOrientations~ipad"; do
+            "$PB" -c "Delete :$KEY" "$PLIST" 2>/dev/null || true
+            "$PB" -c "Add :$KEY array" "$PLIST"
+            "$PB" -c "Add :$KEY:0 string UIInterfaceOrientationLandscapeLeft" "$PLIST"
+            "$PB" -c "Add :$KEY:1 string UIInterfaceOrientationLandscapeRight" "$PLIST"
+          done
+
+          "$PB" -c "Print" "$PLIST"
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build iOS (release, no codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          test -d "$APP_PATH"
+          rm -rf Payload PSController.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/Runner.app
+          zip -qry PSController.ipa Payload
+          unzip -tq PSController.ipa
+          ls -lh PSController.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSController-ipa
+          path: PSController.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
