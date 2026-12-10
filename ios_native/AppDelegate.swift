@@ -166,7 +166,7 @@ final class AudioReceiver {
     private var primed = false
     private var prebuffer: [AVAudioPCMBuffer] = []
     private var jitterPackets = 4
-    private let maxQueued = 12
+    private let maxQueued = 4
     private var lastSeq: UInt16? = nil
     private var lastPacketTime: CFAbsoluteTime = 0
     private var done = DispatchSemaphore(value: 0)
