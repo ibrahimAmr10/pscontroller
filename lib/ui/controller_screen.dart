@@ -24,11 +24,6 @@ class _ControllerScreenState extends State<ControllerScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && app.settings.serverIp.trim().isEmpty) {
-        _openSettings();
-      }
-    });
   }
 
   @override

@@ -7,9 +7,13 @@ import 'settings.dart';
 import 'udp_sender.dart';
 
 /// Owns every long-lived object and keeps them in sync with [AppSettings].
+///
+/// Connection model (USB only): the app listens on TCP ports 5005 (control)
+/// and 5006 (audio); server.py on the PC reaches them through
+/// `pymobiledevice3 usbmux forward`. There is no IP address to configure.
 class AppController {
   AppController() {
-    sender = UdpSender(state);
+    sender = UdpSender(state, bridge);
     engine = InputEngine(
       settings: settings,
       state: state,
@@ -18,6 +22,9 @@ class AppController {
     );
   }
 
+  static const int controlPort = 5005;
+  static const int audioPort = 5006;
+
   final AppSettings settings = AppSettings();
   final PadState state = PadState();
   final NativeBridge bridge = NativeBridge();
@@ -25,7 +32,6 @@ class AppController {
   late final InputEngine engine;
 
   StreamSubscription<double>? _motionSub;
-  String _endpoint = '';
   String _audioKey = '';
   bool _busy = false;
   bool _again = false;
@@ -33,6 +39,9 @@ class AppController {
   Future<void> init() async {
     await settings.load();
     settings.addListener(_onSettings);
+    sender.start();
+    await bridge.startUsb(controlPort);
+    await bridge.syncUsbState();
     await _run();
   }
 
@@ -54,16 +63,7 @@ class AppController {
   }
 
   Future<void> _apply() async {
-    // --- network
-    final String endpoint = '${settings.serverIp}:${settings.serverPort}';
-    if (endpoint != _endpoint) {
-      _endpoint = endpoint;
-      if (settings.serverIp.trim().isNotEmpty) {
-        await sender.start(settings.serverIp, settings.serverPort);
-      } else {
-        sender.stop();
-      }
-    }
+    // --- audio on/off on the PC side (control packet over USB)
     final bool audioWanted = !settings.audioMuted;
     if (sender.audioOn != audioWanted) {
       sender.audioOn = audioWanted;
@@ -75,11 +75,11 @@ class AppController {
       settings.hapticsEnabled ? settings.hapticsStrength : 0.0,
     );
 
-    // --- audio
-    final String audioKey = '${settings.audioPort}:${settings.audioBufferMs}';
+    // --- audio listener / playback
+    final String audioKey = '${settings.audioBufferMs}';
     if (audioKey != _audioKey) {
       _audioKey = audioKey;
-      await bridge.startAudio(settings.audioPort, settings.audioBufferMs);
+      await bridge.startAudio(audioPort, settings.audioBufferMs);
     }
     bridge.setAudioVolume(settings.audioVolume);
     bridge.setAudioMode(settings.audioMode);
@@ -105,8 +105,13 @@ class AppController {
     engine.releaseAll();
   }
 
-  void resume() {
+  /// Back in the foreground: iOS may have closed the listening sockets while
+  /// the app was suspended, so (re)start both listeners. Both calls are idempotent.
+  Future<void> resume() async {
     bridge.restartHaptics();
+    await bridge.startUsb(controlPort);
+    await bridge.startAudio(audioPort, settings.audioBufferMs);
+    await bridge.syncUsbState();
     sender.sendControl();
   }
 }

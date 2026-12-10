@@ -4,82 +4,17 @@ import '../core/app_controller.dart';
 import 'edit_layout_screen.dart';
 import 'themes.dart';
 
-class SettingsScreen extends StatefulWidget {
+class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.app});
 
   final AppController app;
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
-}
-
-class _SettingsScreenState extends State<SettingsScreen> {
-  late final TextEditingController _ip;
-  late final TextEditingController _port;
-  late final TextEditingController _audioPort;
-  String? _error;
-
-  AppController get app => widget.app;
-
-  @override
-  void initState() {
-    super.initState();
-    final s = app.settings;
-    _ip = TextEditingController(text: s.serverIp);
-    _port = TextEditingController(text: s.serverPort.toString());
-    _audioPort = TextEditingController(text: s.audioPort.toString());
-  }
-
-  @override
-  void dispose() {
-    _ip.dispose();
-    _port.dispose();
-    _audioPort.dispose();
-    super.dispose();
-  }
-
-  Future<void> _applyConnection() async {
-    final String ip = _ip.text.trim();
-    final int? port = int.tryParse(_port.text.trim());
-    final int? audioPort = int.tryParse(_audioPort.text.trim());
-    if (!_isValidIpv4(ip)) {
-      setState(() => _error = 'Enter a valid IPv4 address, e.g. 192.168.1.20');
-      return;
-    }
-    if (port == null || port < 1 || port > 65535 ||
-        audioPort == null || audioPort < 1 || audioPort > 65535) {
-      setState(() => _error = 'Ports must be between 1 and 65535');
-      return;
-    }
-    setState(() => _error = null);
-    await app.settings.change(() {
-      app.settings.serverIp = ip;
-      app.settings.serverPort = port;
-      app.settings.audioPort = audioPort;
-    });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Connection settings applied')),
-      );
-    }
-  }
-
-  /// Minimal IPv4 check (avoids importing dart:io just for validation).
-  bool _isValidIpv4(String ip) {
-    final List<String> parts = ip.split('.');
-    if (parts.length != 4) return false;
-    for (final String p in parts) {
-      final int? n = int.tryParse(p);
-      if (n == null || n < 0 || n > 255) return false;
-    }
-    return true;
-  }
-
-  @override
   Widget build(BuildContext context) {
     final s = app.settings;
     return AnimatedBuilder(
-      animation: s,
+      // Rebuild on settings changes AND when the USB link goes up/down.
+      animation: Listenable.merge(<Listenable>[s, app.bridge.usbConnected]),
       builder: (BuildContext context, Widget? _) {
         return Scaffold(
           appBar: AppBar(
@@ -94,53 +29,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           body: ListView(
             padding: const EdgeInsets.all(16),
             children: <Widget>[
-              _section('Connection (PC)'),
-              TextField(
-                controller: _ip,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: InputDecoration(
-                  labelText: 'PC IP address',
-                  helperText:
-                      'Wi-Fi: the PC LAN IP shown by server.py. USB Personal Hotspot: usually 172.20.10.2.',
-                  errorText: _error,
-                ),
-              ),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: TextField(
-                      controller: _port,
-                      keyboardType: TextInputType.number,
-                      decoration:
-                          const InputDecoration(labelText: 'Control port (UDP)'),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: TextField(
-                      controller: _audioPort,
-                      keyboardType: TextInputType.number,
-                      decoration:
-                          const InputDecoration(labelText: 'Audio port (UDP)'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: FilledButton(
-                  onPressed: _applyConnection,
-                  child: const Text('Apply'),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text('Status: ${app.sender.status}',
-                    style: Theme.of(context).textTheme.bodySmall),
-              ),
+              _section(context, 'USB connection'),
+              _usbCard(context),
 
-              _section('Driving'),
+              _section(context, 'Driving'),
               SwitchListTile(
                 title: const Text('Racing mode (pedals + steering)'),
                 value: s.racingMode,
@@ -161,7 +53,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
 
-              _section('Analog'),
+              _section(context, 'Analog'),
               _slider('Analog sensitivity', s.analogSensitivity, 0.5, 2.0,
                   (double v) => s.change(() => s.analogSensitivity = v)),
               _slider('Gyro sensitivity', s.gyroSensitivity, 0.5, 2.0,
@@ -178,7 +70,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
 
-              _section('Haptics'),
+              _section(context, 'Haptics'),
               SwitchListTile(
                 title: const Text('Proportional haptics'),
                 value: s.hapticsEnabled,
@@ -188,7 +80,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   (double v) => s.change(() => s.hapticsStrength = v),
                   percent: true),
 
-              _section('PC audio on the phone'),
+              _section(context, 'PC audio on the phone'),
               SwitchListTile(
                 title: const Text('Mute (stops the stream)'),
                 value: s.audioMuted,
@@ -208,11 +100,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onSelectionChanged: (Set<int> v) =>
                     s.change(() => s.audioMode = v.first),
               ),
-              _slider('Jitter buffer (ms)', s.audioBufferMs.toDouble(), 10, 60,
-                  (double v) => s.change(() => s.audioBufferMs = (v / 5).round() * 5),
-                  divisions: 10, decimals: 0),
+              // Over USB the jitter is tiny; the native player keeps at most
+              // 4 x 5 ms queued, so the useful range is 5..15 ms.
+              _slider('Jitter buffer (ms)', s.audioBufferMs.toDouble(), 5, 15,
+                  (double v) =>
+                      s.change(() => s.audioBufferMs = (v / 5).round() * 5),
+                  divisions: 2, decimals: 0),
 
-              _section('Theme'),
+              _section(context, 'Theme'),
               Wrap(
                 spacing: 8,
                 children: <Widget>[
@@ -225,7 +120,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
 
-              _section('Layout'),
+              _section(context, 'Layout'),
               Wrap(
                 spacing: 8,
                 children: <Widget>[
@@ -253,7 +148,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _section(String title) => Padding(
+  Widget _usbCard(BuildContext context) {
+    final bool connected = app.sender.isConnected;
+    final Color color = connected ? Colors.greenAccent : Colors.amberAccent;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(connected ? Icons.usb : Icons.usb_off, color: color),
+                const SizedBox(width: 10),
+                Text(
+                  app.sender.status,
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(color: color),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'No Wi-Fi or Personal Hotspot needed. Connect the cable, tap Trust, '
+              'keep this app open on screen, and run server.py on the PC '
+              '(it starts the USB tunnels by itself).',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Listening on TCP ${AppController.controlPort} (control) and '
+              '${AppController.audioPort} (audio).',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _section(BuildContext context, String title) => Padding(
         padding: const EdgeInsets.only(top: 22, bottom: 6),
         child: Text(title, style: Theme.of(context).textTheme.titleMedium),
       );
@@ -268,22 +204,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     int? divisions,
     int decimals = 2,
   }) {
-    final String shown = percent
-        ? '${(value * 100).round()}%'
-        : value.toStringAsFixed(decimals);
+    final double shown = value.clamp(min, max).toDouble();
+    final String text =
+        percent ? '${(shown * 100).round()}%' : shown.toStringAsFixed(decimals);
     return Row(
       children: <Widget>[
         SizedBox(width: 140, child: Text(label)),
         Expanded(
           child: Slider(
-            value: value.clamp(min, max).toDouble(),
+            value: shown,
             min: min,
             max: max,
             divisions: divisions,
             onChanged: onChanged,
           ),
         ),
-        SizedBox(width: 48, child: Text(shown, textAlign: TextAlign.end)),
+        SizedBox(width: 48, child: Text(text, textAlign: TextAlign.end)),
       ],
     );
   }

@@ -3,22 +3,200 @@ import UIKit
 import CoreHaptics
 import CoreMotion
 import AVFoundation
+import Network
 import Darwin
 
 // =====================================================================
-// PSController native bridge (single file so it is already part of the
-// Xcode target - no project.pbxproj changes needed).
+// PSController native bridge - USB only (single file, already part of the
+// Xcode target so no project.pbxproj changes are needed).
+//
+// The phone is the TCP *server*; the PC reaches it through
+// `pymobiledevice3 usbmux forward` (usbmuxd tunnel over the USB cable).
 //
 // Channels:
+//   psctl/usb     (MethodChannel): start, stop, send, isConnected
+//                  native -> Dart: stateChanged(Bool)
 //   psctl/haptics (MethodChannel): isSupported, tap, analog, setStrength,
 //                                  stopAll, restart
 //   psctl/audio   (MethodChannel): start, stop, setVolume, setMode, setMuted
 //   psctl/motion  (EventChannel) : stream of gravity angle (radians)
 //
-// Audio wire format (PC -> phone, UDP):
-//   u8 magic 0xA1 | u8 format 0x01 (48 kHz, stereo, s16le) | u16 seq (LE)
-//   followed by interleaved s16le PCM frames (normally 240 frames = 5 ms)
+// Control port 5005 (phone -> PC): 20-byte input packets, 4-byte control packets.
+// Audio port   5006 (PC -> phone): exactly 964-byte frames
+//   u8 magic 0xA1 | u8 format 0x01 (48 kHz, stereo, s16le) | u16 seq (LE) | 960 B PCM
 // =====================================================================
+
+/// TCP parameters shared by every connection: Nagle disabled + fast dead-peer detection.
+private func makeTcpParameters() -> NWParameters {
+    let tcp = NWProtocolTCP.Options()
+    tcp.noDelay = true
+    tcp.enableKeepalive = true
+    tcp.keepaliveIdle = 2
+    tcp.keepaliveInterval = 1
+    tcp.keepaliveCount = 3
+    let params = NWParameters(tls: nil, tcp: tcp)
+    params.allowLocalEndpointReuse = true
+    return params
+}
+
+// MARK: - USB control listener (TCP :5005)
+
+final class UsbControlListener {
+    private let queue = DispatchQueue(label: "psctl.usb", qos: .userInteractive)
+    private var listener: NWListener?
+    private var listenerPort: UInt16 = 0
+    private var connection: NWConnection?
+    private var connected = false
+    private var wantRunning = false
+    private var inflight = 0
+    private let maxInflight = 6
+
+    /// Called on the main thread whenever the connection state changes.
+    var onStateChange: ((Bool) -> Void)?
+
+    var isConnectedNow: Bool {
+        return queue.sync { connected }
+    }
+
+    // MARK: lifecycle
+
+    func start(port: UInt16) {
+        queue.async {
+            self.wantRunning = true
+            self.startLocked(port: port)
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.wantRunning = false
+            self.teardownListener()
+            if let c = self.connection {
+                self.connection = nil
+                c.cancel()
+            }
+            self.inflight = 0
+            self.setConnected(false)
+        }
+    }
+
+    private func startLocked(port: UInt16) {
+        if listener != nil && listenerPort == port { return } // already starting / ready
+        teardownListener()
+        listenerPort = port
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        do {
+            let l = try NWListener(using: makeTcpParameters(), on: nwPort)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.accept(conn)
+            }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self = self, let l = l, self.listener === l else { return }
+                switch state {
+                case .failed, .cancelled:
+                    self.listener = nil
+                    l.cancel()
+                    self.scheduleRestart()
+                default:
+                    break
+                }
+            }
+            listener = l
+            l.start(queue: queue)
+        } catch {
+            listener = nil
+            scheduleRestart()
+        }
+    }
+
+    private func teardownListener() {
+        if let l = listener {
+            listener = nil
+            l.cancel()
+        }
+    }
+
+    private func scheduleRestart() {
+        queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self, self.wantRunning, self.listener == nil else { return }
+            self.startLocked(port: self.listenerPort)
+        }
+    }
+
+    // MARK: connection handling
+
+    private func accept(_ conn: NWConnection) {
+        // Only one control connection at a time: the newest one wins.
+        if let old = connection {
+            connection = nil
+            old.cancel()
+        }
+        connection = conn
+        inflight = 0
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn else { return }
+            switch state {
+            case .ready:
+                if self.connection === conn { self.setConnected(true) }
+            case .failed, .cancelled:
+                self.connectionEnded(conn)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+        drain(conn)
+    }
+
+    /// The PC never sends data on this channel; reading is only used to notice EOF/reset.
+    private func drain(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak conn] _, _, isComplete, error in
+            guard let self = self, let conn = conn else { return }
+            if error != nil || isComplete {
+                self.connectionEnded(conn)
+                conn.cancel()
+                return
+            }
+            self.drain(conn)
+        }
+    }
+
+    private func connectionEnded(_ conn: NWConnection) {
+        guard connection === conn else { return } // an older, already replaced connection
+        connection = nil
+        inflight = 0
+        setConnected(false)
+    }
+
+    private func setConnected(_ value: Bool) {
+        guard connected != value else { return }
+        connected = value
+        DispatchQueue.main.async { [weak self] in
+            self?.onStateChange?(value)
+        }
+    }
+
+    // MARK: sending
+
+    /// Sends a packet to the PC. Nothing is sent unless a PC connection is active.
+    func send(_ data: Data) {
+        queue.async {
+            guard self.connected, let c = self.connection else { return }
+            // Input state packets (20 bytes) are superseded by the next one: when the
+            // link stalls, drop them instead of building a backlog.
+            if data.count == 20 && self.inflight >= self.maxInflight { return }
+            self.inflight += 1
+            c.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self = self else { return }
+                self.inflight = max(0, self.inflight - 1)
+                if error != nil {
+                    self.connectionEnded(c)
+                    c.cancel()
+                }
+            })
+        }
+    }
+}
 
 // MARK: - Haptics
 
@@ -149,10 +327,12 @@ final class HapticsManager {
     }
 }
 
-// MARK: - Audio receiver (UDP -> AVAudioEngine) with audio-to-haptic option
+// MARK: - Audio receiver (TCP :5006 -> AVAudioEngine) with audio-to-haptic option
 
 final class AudioReceiver {
     static let hapticId = 100
+    static let frameBytes = 964      // 4 header + 960 PCM (240 frames * 2 ch * 2 bytes)
+    static let maxQueued = 4         // max 4 x 5 ms of audio waiting to be played
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -160,16 +340,19 @@ final class AudioReceiver {
     private var attached = false
     private var observer: NSObjectProtocol?
 
+    // Network state (netQueue only)
+    private let netQueue = DispatchQueue(label: "psctl.audio.net", qos: .userInteractive)
+    private var listener: NWListener?
+    private var listenerPort: UInt16 = 0
+    private var connection: NWConnection?
+    private var wantRunning = false
+
+    // Playback state (guarded by `lock`: touched by netQueue and the audio thread)
     private let lock = NSLock()
-    private var running = false
     private var queued = 0
     private var primed = false
     private var prebuffer: [AVAudioPCMBuffer] = []
-    private var jitterPackets = 4
-    private let maxQueued = 4
-    private var lastSeq: UInt16? = nil
-    private var lastPacketTime: CFAbsoluteTime = 0
-    private var done = DispatchSemaphore(value: 0)
+    private var jitterPackets = 2
 
     private var level: Float = 0
     private var counter = 0
@@ -197,12 +380,14 @@ final class AudioReceiver {
         if mode == 0 { haptics?.analog(id: AudioReceiver.hapticId, magnitude: 0) }
     }
 
+    /// Idempotent: safe to call again with the same port (e.g. when the app returns to the foreground).
     func start(port: UInt16, bufferMs: Int) throws {
-        stop()
-        jitterPackets = max(1, min(16, bufferMs / 5))
+        // Keep at least one slot of headroom below maxQueued, otherwise every packet would be dropped.
+        jitterPackets = max(1, min(AudioReceiver.maxQueued - 1, bufferMs / 5))
 
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [])
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setPreferredSampleRate(48000)
         try session.setPreferredIOBufferDuration(0.005)
         try session.setActive(true)
@@ -219,36 +404,27 @@ final class AudioReceiver {
                 self?.restartEngine()
             }
         }
-        try engine.start()
+        if !engine.isRunning { try engine.start() }
         player.volume = muted ? 0 : volume
-        player.play()
+        if !player.isPlaying { player.play() }
 
-        let sock = try openSocket(port: port)
-        lock.lock()
-        running = true
-        queued = 0
-        primed = false
-        prebuffer.removeAll()
-        lastSeq = nil
-        lastPacketTime = 0
-        lock.unlock()
-
-        done = DispatchSemaphore(value: 0)
-        let thread = Thread { [weak self] in
-            self?.receiveLoop(sock)
+        netQueue.async {
+            self.wantRunning = true
+            self.startListenerLocked(port: port)
         }
-        thread.name = "psctl.audio.rx"
-        thread.qualityOfService = .userInteractive
-        thread.start()
     }
 
     func stop() {
-        lock.lock()
-        let wasRunning = running
-        running = false
-        lock.unlock()
-        if wasRunning {
-            _ = done.wait(timeout: .now() + 0.6)
+        netQueue.async {
+            self.wantRunning = false
+            if let l = self.listener {
+                self.listener = nil
+                l.cancel()
+            }
+            if let c = self.connection {
+                self.connection = nil
+                c.cancel()
+            }
         }
         player.stop()
         if engine.isRunning { engine.stop() }
@@ -256,111 +432,135 @@ final class AudioReceiver {
     }
 
     private func restartEngine() {
+        resetPlaybackState()
+        do {
+            try engine.start()
+            player.play()
+        } catch {
+            // will be retried on the next configuration change
+        }
+    }
+
+    private func resetPlaybackState() {
         lock.lock()
         queued = 0
         primed = false
         prebuffer.removeAll()
         lock.unlock()
+    }
+
+    // MARK: TCP listener (netQueue)
+
+    private func startListenerLocked(port: UInt16) {
+        if listener != nil && listenerPort == port { return } // already starting / ready
+        if let l = listener {
+            listener = nil
+            l.cancel()
+        }
+        listenerPort = port
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         do {
-            try engine.start()
-            player.play()
-        } catch {
-            // will be retried on next configuration change
-        }
-    }
-
-    // MARK: socket
-
-    private func openSocket(port: UInt16) throws -> Int32 {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        if fd < 0 {
-            throw NSError(domain: "psctl.audio", code: Int(errno),
-                          userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
-        }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var rcvbuf: Int32 = 1 << 16
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 0, tv_usec: 200_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr = in_addr(s_addr: 0) // INADDR_ANY
-
-        let rc = withUnsafePointer(to: &addr) { ptr -> Int32 in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            let l = try NWListener(using: makeTcpParameters(), on: nwPort)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.accept(conn)
             }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                guard let self = self, let l = l, self.listener === l else { return }
+                switch state {
+                case .failed, .cancelled:
+                    self.listener = nil
+                    l.cancel()
+                    self.scheduleRestart()
+                default:
+                    break
+                }
+            }
+            listener = l
+            l.start(queue: netQueue)
+        } catch {
+            listener = nil
+            scheduleRestart()
         }
-        if rc < 0 {
-            let code = Int(errno)
-            close(fd)
-            throw NSError(domain: "psctl.audio", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "bind() failed on UDP port \(port)"])
-        }
-        return fd
     }
 
-    private var isRunning: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return running
+    private func scheduleRestart() {
+        netQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self, self.wantRunning, self.listener == nil else { return }
+            self.startListenerLocked(port: self.listenerPort)
+        }
     }
 
-    private func receiveLoop(_ sock: Int32) {
-        var buf = [UInt8](repeating: 0, count: 2048)
-        let cap = buf.count
-        while isRunning {
-            let n = recv(sock, &buf, cap, 0)
-            if n < 0 {
-                if errno == EAGAIN || errno == EINTR { continue }
+    private func accept(_ conn: NWConnection) {
+        if let old = connection {
+            connection = nil
+            old.cancel()
+        }
+        connection = conn
+        resetPlaybackState()
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.dropConnection(conn)
+            default:
                 break
             }
-            if n < 8 { continue }
-            handle(buf, Int(n))
         }
-        close(sock)
-        done.signal()
+        conn.start(queue: netQueue)
+        receiveFrame(conn)
     }
 
-    // MARK: packet handling
+    private func dropConnection(_ conn: NWConnection) {
+        if connection === conn { connection = nil }
+        conn.cancel()
+        haptics?.analog(id: AudioReceiver.hapticId, magnitude: 0)
+    }
 
-    private func handle(_ buf: [UInt8], _ n: Int) {
-        guard buf[0] == 0xA1, buf[1] == 0x01 else { return }
-        let seq = UInt16(buf[2]) | (UInt16(buf[3]) << 8)
-        let now = CFAbsoluteTimeGetCurrent()
-
-        lock.lock()
-        if now - lastPacketTime > 1.0 {
-            // stream (re)started: forget old sequence + stale prebuffer
-            lastSeq = nil
-            prebuffer.removeAll()
-            primed = false
-        }
-        lastPacketTime = now
-        if let last = lastSeq {
-            let diff = seq &- last
-            if diff == 0 || diff >= 0x8000 {
-                lock.unlock()
+    /// Reads exactly one 964-byte frame, then schedules the next read.
+    private func receiveFrame(_ conn: NWConnection) {
+        conn.receive(
+            minimumIncompleteLength: AudioReceiver.frameBytes,
+            maximumLength: AudioReceiver.frameBytes
+        ) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self = self, let conn = conn else { return }
+            guard self.connection === conn else {
+                conn.cancel()
                 return
             }
+            if let data = data, data.count == AudioReceiver.frameBytes {
+                if !self.process(data) {
+                    // header mismatch = stream out of sync: drop it, the PC reconnects
+                    self.dropConnection(conn)
+                    return
+                }
+            } else if let data = data, !data.isEmpty {
+                self.dropConnection(conn) // truncated frame at EOF
+                return
+            }
+            if error != nil || isComplete {
+                self.dropConnection(conn)
+                return
+            }
+            self.receiveFrame(conn)
         }
-        lastSeq = seq
-        lock.unlock()
+    }
 
-        let frames = (n - 4) / 4
-        guard frames > 0, frames <= 1024 else { return }
+    // MARK: frame processing
+
+    /// Returns false when the frame header is invalid.
+    private func process(_ data: Data) -> Bool {
+        let frames = (AudioReceiver.frameBytes - 4) / 4 // 240
         guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-              let channels = pcm.floatChannelData else { return }
+              let channels = pcm.floatChannelData else { return true }
         pcm.frameLength = AVAudioFrameCount(frames)
         let left = channels[0]
         let right = channels[1]
 
+        var valid = false
         var sumSq: Float = 0
-        buf.withUnsafeBytes { raw in
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard raw.count == AudioReceiver.frameBytes, raw[0] == 0xA1, raw[1] == 0x01 else { return }
+            valid = true
             for i in 0..<frames {
                 let o = 4 + i * 4
                 let l = Int16(bitPattern: UInt16(raw[o]) | (UInt16(raw[o + 1]) << 8))
@@ -372,6 +572,7 @@ final class AudioReceiver {
                 sumSq += lf * lf + rf * rf
             }
         }
+        if !valid { return false }
 
         if mode == 1 || mode == 2 {
             let rms = (sumSq / Float(frames * 2)).squareRoot()
@@ -380,12 +581,13 @@ final class AudioReceiver {
         if (mode == 0 || mode == 2) && !muted {
             enqueue(pcm)
         }
+        return true
     }
 
     private func updateHaptic(_ rms: Float) {
         let target = min(1.0, rms * 4.0)
         if target > level {
-            level = target                      // fast attack
+            level = target                       // fast attack
         } else {
             level = level * 0.85 + target * 0.15 // slower release
         }
@@ -408,7 +610,8 @@ final class AudioReceiver {
             }
             return
         }
-        if queued >= maxQueued { return } // bound latency: drop instead of piling up
+        // Bound latency (and CPU contention with CoreHaptics): drop instead of piling up.
+        if queued >= AudioReceiver.maxQueued { return }
         scheduleLocked(pcm)
     }
 
@@ -455,20 +658,29 @@ final class MotionStreamHandler: NSObject, FlutterStreamHandler {
 // MARK: - Bridge
 
 final class NativeBridge {
+    let usb = UsbControlListener()
     let haptics = HapticsManager()
     let audio = AudioReceiver()
     let motion = MotionStreamHandler()
 
+    private let usbChannel: FlutterMethodChannel
     private let hapticsChannel: FlutterMethodChannel
     private let audioChannel: FlutterMethodChannel
     private let motionChannel: FlutterEventChannel
 
     init(messenger: FlutterBinaryMessenger) {
+        usbChannel = FlutterMethodChannel(name: "psctl/usb", binaryMessenger: messenger)
         hapticsChannel = FlutterMethodChannel(name: "psctl/haptics", binaryMessenger: messenger)
         audioChannel = FlutterMethodChannel(name: "psctl/audio", binaryMessenger: messenger)
         motionChannel = FlutterEventChannel(name: "psctl/motion", binaryMessenger: messenger)
         audio.haptics = haptics
 
+        usb.onStateChange = { [weak self] connected in
+            self?.usbChannel.invokeMethod("stateChanged", arguments: connected)
+        }
+        usbChannel.setMethodCallHandler { [weak self] call, result in
+            self?.handleUsb(call, result)
+        }
         hapticsChannel.setMethodCallHandler { [weak self] call, result in
             self?.handleHaptics(call, result)
         }
@@ -480,6 +692,27 @@ final class NativeBridge {
 
     private func num(_ args: [String: Any], _ key: String, _ fallback: Double) -> Double {
         return (args[key] as? NSNumber)?.doubleValue ?? fallback
+    }
+
+    private func handleUsb(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any] ?? [:]
+        switch call.method {
+        case "start":
+            usb.start(port: UInt16(truncatingIfNeeded: Int(num(args, "port", 5005))))
+            result(nil)
+        case "stop":
+            usb.stop()
+            result(nil)
+        case "isConnected":
+            result(usb.isConnectedNow)
+        case "send":
+            if let typed = call.arguments as? FlutterStandardTypedData {
+                usb.send(typed.data)
+            }
+            result(nil)
+        default:
+            result(FlutterMethodNotImplemented)
+        }
     }
 
     private func handleHaptics(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
@@ -514,7 +747,7 @@ final class NativeBridge {
         switch call.method {
         case "start":
             let port = UInt16(truncatingIfNeeded: Int(num(args, "port", 5006)))
-            let ms = Int(num(args, "bufferMs", 20))
+            let ms = Int(num(args, "bufferMs", 10))
             do {
                 try audio.start(port: port, bufferMs: ms)
                 result(nil)
@@ -549,7 +782,7 @@ final class NativeBridge {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
-        application.isIdleTimerDisabled = true // keep the screen on while playing
+        application.isIdleTimerDisabled = true // keep the screen on: iOS suspends listeners in the background
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }
 
