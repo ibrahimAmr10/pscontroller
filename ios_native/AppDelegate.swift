@@ -126,9 +126,9 @@ final class UsbControlListener {
     // MARK: connection handling
 
     private func accept(_ conn: NWConnection) {
-        if case .hostport(let host, _) = conn.endpoint {
+        if case .hostPort(let host, _) = conn.endpoint {
             let ip = "\(host)"
-            if ip != "127.0.0.1" && ip != "::1"{
+            if !ip.hasPrefix("127.0.0.1") && !ip.hasPrefix("::1") {
                 conn.cancel()
                 return
             }
@@ -498,9 +498,9 @@ final class AudioReceiver {
     }
 
     private func accept(_ conn: NWConnection) {
-         if case .hostport(let host, _) = conn.endpoint {
+         if case .hostPort(let host, _) = conn.endpoint {
             let ip = "\(host)"
-            if ip != "127.0.0.1" && ip != "::1"{
+            if !ip.hasPrefix("127.0.0.1") && !ip.hasPrefix("::1") {
                 conn.cancel()
                 return
             }
