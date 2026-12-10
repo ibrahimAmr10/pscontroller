@@ -126,6 +126,13 @@ final class UsbControlListener {
     // MARK: connection handling
 
     private func accept(_ conn: NWConnection) {
+        if case .hostport(let host, _) = conn.endpoint {
+            let ip = "\(host)"
+            if ip != "127.0.0.1" && ip != "::1"{
+                conn.cancel()
+                return
+            }
+        }
         // Only one control connection at a time: the newest one wins.
         if let old = connection {
             connection = nil
@@ -491,6 +498,13 @@ final class AudioReceiver {
     }
 
     private func accept(_ conn: NWConnection) {
+         if case .hostport(let host, _) = conn.endpoint {
+            let ip = "\(host)"
+            if ip != "127.0.0.1" && ip != "::1"{
+                conn.cancel()
+                return
+            }
+         } 
         if let old = connection {
             connection = nil
             old.cancel()
