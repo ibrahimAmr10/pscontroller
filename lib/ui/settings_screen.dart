@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/app_controller.dart';
+import '../models/layout_model.dart';
 import 'edit_layout_screen.dart';
 import 'themes.dart';
 
@@ -31,6 +32,11 @@ class SettingsScreen extends StatelessWidget {
             children: <Widget>[
               _section(context, 'USB connection'),
               _usbCard(context),
+              OutlinedButton.icon(
+                onPressed: app.reconnect,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Reconnect'),
+              ),
 
               _section(context, 'Driving'),
               SwitchListTile(
@@ -44,6 +50,25 @@ class SettingsScreen extends StatelessWidget {
                 value: s.gyroEnabled,
                 onChanged: (bool v) => s.change(() => s.gyroEnabled = v),
               ),
+              SegmentedButton<int>(
+                segments: const <ButtonSegment<int>>[
+                  ButtonSegment<int>(value: 0, label: Text('Classic')),
+                  ButtonSegment<int>(value: 1, label: Text('Full Tilt')),
+                ],
+                selected: <int>{s.gyroDrivingMode},
+                onSelectionChanged: (Set<int> v) =>
+                    s.change(() => s.gyroDrivingMode = v.first),
+              ),
+              if (s.gyroDrivingMode == 1) ...<Widget>[
+                _slider('Pedal max angle', s.pedalMaxAngle, 15, 45,
+                    (double v) => s.change(() => s.pedalMaxAngle = v),
+                    decimals: 0),
+                _slider('Pedal sensitivity', s.pedalSensitivity, 0.5, 2.0,
+                    (double v) => s.change(() => s.pedalSensitivity = v)),
+                _slider('Pedal deadzone', s.pedalDeadzone, 1, 8,
+                    (double v) => s.change(() => s.pedalDeadzone = v),
+                    decimals: 0),
+              ],
               Align(
                 alignment: Alignment.centerLeft,
                 child: OutlinedButton.icon(
@@ -79,6 +104,45 @@ class SettingsScreen extends StatelessWidget {
               _slider('Strength', s.hapticsStrength, 0.0, 1.0,
                   (double v) => s.change(() => s.hapticsStrength = v),
                   percent: true),
+              SwitchListTile(
+                title: const Text('Stick / pedal haptics'),
+                value: s.analogHaptics,
+                onChanged: (bool v) {
+                  app.bridge.stopHaptics();
+                  s.change(() => s.analogHaptics = v);
+                },
+              ),
+              ExpansionTile(
+                title: const Text('Per-control strength'),
+                children: <Widget>[
+                  _slider('Apply to all', s.hapticOf('all'), 0, 1,
+                      (double v) => s.change(() {
+                            for (final String id in <String>['all', ...kSpecs.keys]) {
+                              s.hapticMap[id] = v;
+                            }
+                          }),
+                      percent: true),
+                  for (final ElementSpec e in kSpecs.values)
+                    _slider(e.label, s.hapticOf(e.id), 0, 1,
+                        (double v) => s.change(() => s.hapticMap[e.id] = v),
+                        percent: true),
+                  TextButton(
+                    onPressed: () => s.change(s.hapticMap.clear),
+                    child: const Text('Reset haptics'),
+                  ),
+                ],
+              ),
+              _section(context, 'Floating sticks'),
+              for (final String id in s.floating.keys) ...<Widget>[
+                SwitchListTile(
+                  title: Text('${kSpecs[id]!.label}: floating'),
+                  value: s.floating[id]!,
+                  onChanged: (bool v) => s.change(() => s.floating[id] = v),
+                ),
+                if (s.floating[id]!)
+                  _slider('Zone radius', s.floatZone[id]!, 0.2, 1.2,
+                      (double v) => s.change(() => s.floatZone[id] = v)),
+              ],
 
               _section(context, 'PC audio on the phone'),
               SwitchListTile(
@@ -140,6 +204,18 @@ class SettingsScreen extends StatelessWidget {
                   ),
                 ],
               ),
+              for (int n = 1; n <= 3; n++)
+                Row(
+                  children: <Widget>[
+                    Expanded(child: Text('Saved layout $n')),
+                    TextButton(
+                        onPressed: () => s.saveSlot(n),
+                        child: const Text('Save')),
+                    TextButton(
+                        onPressed: s.hasSlot(n) ? () => s.loadSlot(n) : null,
+                        child: const Text('Load')),
+                  ],
+                ),
               const SizedBox(height: 32),
             ],
           ),

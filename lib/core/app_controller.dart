@@ -31,8 +31,11 @@ class AppController {
   late final UdpSender sender;
   late final InputEngine engine;
 
-  StreamSubscription<double>? _motionSub;
+  StreamSubscription<({double roll, double pitch})>? _motionSub;
   String _audioKey = '';
+  bool? _fullTilt;
+  bool _background = false;
+  bool _menu = false;
   bool _busy = false;
   bool _again = false;
 
@@ -85,12 +88,17 @@ class AppController {
     bridge.setAudioMode(settings.audioMode);
     bridge.setAudioMuted(settings.audioMuted);
 
+    if (_fullTilt != settings.fullTilt) {
+      _fullTilt = settings.fullTilt;
+      engine.resetMotion();
+    }
+
     // --- motion (only while racing mode + gyro are on)
     final bool wantMotion = settings.racingMode && settings.gyroEnabled;
     if (wantMotion && _motionSub == null) {
       engine.resetMotion();
-      _motionSub = bridge.motionAngle.listen(
-        engine.onMotionAngle,
+      _motionSub = bridge.motion.listen(
+        engine.onMotion,
         onError: (Object _) {},
       );
     } else if (!wantMotion && _motionSub != null) {
@@ -102,12 +110,30 @@ class AppController {
 
   /// App went to background / another screen: never leave inputs stuck.
   void pause() {
-    engine.releaseAll();
+    _background = true;
+    _sync();
+  }
+
+  void setMenu(bool open) {
+    _menu = open;
+    _sync();
+  }
+
+  void _sync() => engine.setSuspended(_background || _menu);
+
+  Future<void> reconnect() async {
+    bridge.stopUsb();
+    bridge.stopAudio();
+    await bridge.startUsb(controlPort);
+    await bridge.startAudio(audioPort, settings.audioBufferMs);
+    await bridge.syncUsbState();
   }
 
   /// Back in the foreground: iOS may have closed the listening sockets while
   /// the app was suspended, so (re)start both listeners. Both calls are idempotent.
   Future<void> resume() async {
+    _background = false;
+    _sync();
     bridge.restartHaptics();
     await bridge.startUsb(controlPort);
     await bridge.startAudio(audioPort, settings.audioBufferMs);

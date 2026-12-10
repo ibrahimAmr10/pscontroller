@@ -658,7 +658,10 @@ final class MotionStreamHandler: NSObject, FlutterStreamHandler {
             guard let g = motion?.gravity else { return }
             // Angle of the gravity vector in the screen plane: rotating the phone
             // like a steering wheel changes it one-to-one, in any landscape side.
-            events(atan2(g.y, g.x))
+            events([
+                "roll": atan2(g.y, g.x),
+                "pitch": atan2(-g.z, hypot(g.x, g.y)),
+            ])
         }
         return nil
     }

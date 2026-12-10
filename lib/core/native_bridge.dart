@@ -121,6 +121,12 @@ class NativeBridge {
   // ----------------------------------------------------------------- motion
 
   /// Angle (radians) of the gravity vector in the screen plane, ~100 Hz.
-  Stream<double> get motionAngle =>
-      _motion.receiveBroadcastStream().map((dynamic e) => (e as num).toDouble());
+  Stream<({double roll, double pitch})> get motion =>
+      _motion.receiveBroadcastStream().map((dynamic e) {
+        final Map<dynamic, dynamic> m = e as Map<dynamic, dynamic>;
+        return (
+          roll: (m['roll'] as num).toDouble(),
+          pitch: (m['pitch'] as num).toDouble(),
+        );
+      });
 }

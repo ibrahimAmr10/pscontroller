@@ -29,9 +29,22 @@ class AppSettings extends ChangeNotifier {
   bool racingMode = false;
   bool gyroEnabled = true;
 
+  /// 0 = Classic (steering only), 1 = Full Tilt (steering + pedals).
+  int gyroDrivingMode = 0;
+  double pedalMaxAngle = 30;
+  double pedalSensitivity = 1.0;
+  double pedalDeadzone = 3;
+  bool get fullTilt => racingMode && gyroEnabled && gyroDrivingMode == 1;
+
   // Haptics
   bool hapticsEnabled = true;
   double hapticsStrength = 1.0;
+  bool analogHaptics = true;
+  Map<String, double> hapticMap = <String, double>{};
+  double hapticOf(String id) => hapticMap[id] ?? 1.0;
+
+  Map<String, bool> floating = <String, bool>{'stick_l': false, 'stick_r': false};
+  Map<String, double> floatZone = <String, double>{'stick_l': 0.5, 'stick_r': 0.5};
 
   // Audio
   double audioVolume = 1.0;
@@ -58,6 +71,15 @@ class AppSettings extends ChangeNotifier {
 
   Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
+    analogHaptics = _prefs.getBool('analogHaptics') ?? true;
+    try {
+      (jsonDecode(_prefs.getString('hapticMap') ?? '{}') as Map<String, dynamic>)
+          .forEach((String k, dynamic v) => hapticMap[k] = (v as num).toDouble());
+    } catch (_) {}
+    for (final String id in floating.keys.toList()) {
+      floating[id] = _prefs.getBool('float_$id') ?? false;
+      floatZone[id] = _prefs.getDouble('zone_$id') ?? 0.5;
+    }
     serverIp = _prefs.getString('serverIp') ?? '';
     serverPort = _prefs.getInt('serverPort') ?? 5005;
     audioPort = _prefs.getInt('audioPort') ?? 5006;
@@ -69,6 +91,10 @@ class AppSettings extends ChangeNotifier {
     deadzone = _prefs.getDouble('deadzone') ?? defaultDeadzone;
     racingMode = _prefs.getBool('racingMode') ?? false;
     gyroEnabled = _prefs.getBool('gyroEnabled') ?? true;
+    gyroDrivingMode = _prefs.getInt('gyroDrivingMode') ?? 0;
+    pedalMaxAngle = _prefs.getDouble('pedalMaxAngle') ?? 30;
+    pedalSensitivity = _prefs.getDouble('pedalSensitivity') ?? 1.0;
+    pedalDeadzone = _prefs.getDouble('pedalDeadzone') ?? 3;
     hapticsEnabled = _prefs.getBool('hapticsEnabled') ?? true;
     hapticsStrength = _prefs.getDouble('hapticsStrength') ?? 1.0;
     audioVolume = _prefs.getDouble('audioVolume') ?? 1.0;
@@ -111,6 +137,12 @@ class AppSettings extends ChangeNotifier {
       );
 
   Future<void> _save() async {
+    await _prefs.setBool('analogHaptics', analogHaptics);
+    await _prefs.setString('hapticMap', jsonEncode(hapticMap));
+    for (final String id in floating.keys) {
+      await _prefs.setBool('float_$id', floating[id]!);
+      await _prefs.setDouble('zone_$id', floatZone[id]!);
+    }
     await _prefs.setString('serverIp', serverIp);
     await _prefs.setInt('serverPort', serverPort);
     await _prefs.setInt('audioPort', audioPort);
@@ -120,6 +152,10 @@ class AppSettings extends ChangeNotifier {
     await _prefs.setDouble('deadzone', deadzone);
     await _prefs.setBool('racingMode', racingMode);
     await _prefs.setBool('gyroEnabled', gyroEnabled);
+    await _prefs.setInt('gyroDrivingMode', gyroDrivingMode);
+    await _prefs.setDouble('pedalMaxAngle', pedalMaxAngle);
+    await _prefs.setDouble('pedalSensitivity', pedalSensitivity);
+    await _prefs.setDouble('pedalDeadzone', pedalDeadzone);
     await _prefs.setBool('hapticsEnabled', hapticsEnabled);
     await _prefs.setDouble('hapticsStrength', hapticsStrength);
     await _prefs.setDouble('audioVolume', audioVolume);
@@ -140,6 +176,9 @@ class AppSettings extends ChangeNotifier {
     analogSensitivity = defaultAnalogSensitivity;
     gyroSensitivity = defaultGyroSensitivity;
     deadzone = defaultDeadzone;
+    pedalMaxAngle = 30;
+    pedalSensitivity = 1.0;
+    pedalDeadzone = 3;
   }
 
   // ---------------------------------------------------------------- layouts
@@ -154,6 +193,23 @@ class AppSettings extends ChangeNotifier {
   Future<void> commitLayouts() async {
     await _prefs.setString('layoutNormal', _encodeLayout(normalLayout));
     await _prefs.setString('layoutRacing', _encodeLayout(racingLayout));
+  }
+
+  String _slotKey(int n) => 'slot${n}_${racingMode ? 'racing' : 'normal'}';
+  bool hasSlot(int n) => _prefs.containsKey(_slotKey(n));
+  Future<void> saveSlot(int n) async {
+    await _prefs.setString(_slotKey(n), _encodeLayout(activeLayout));
+    notifyListeners();
+  }
+
+  Future<void> loadSlot(int n) async {
+    if (racingMode) {
+      racingLayout = _loadLayout(_slotKey(n), defaultRacingLayout());
+    } else {
+      normalLayout = _loadLayout(_slotKey(n), defaultNormalLayout());
+    }
+    notifyListeners();
+    await commitLayouts();
   }
 
   Future<void> resetActiveLayout() async {

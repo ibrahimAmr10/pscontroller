@@ -42,17 +42,19 @@ class _ControllerScreenState extends State<ControllerScreen>
   }
 
   Future<void> _openSettings() async {
-    app.pause();
+    app.setMenu(true);
     await Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => SettingsScreen(app: app)),
     );
+    app.setMenu(false);
   }
 
   Future<void> _openEditor() async {
-    app.pause();
+    app.setMenu(true);
     await Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => EditLayoutScreen(app: app)),
     );
+    app.setMenu(false);
   }
 
   @override
@@ -151,6 +153,14 @@ class _ControllerScreenState extends State<ControllerScreen>
             'Re-centre steering',
             app.engine.recenter,
           ),
+          if (settings.racingMode && settings.gyroEnabled)
+            button(
+              Icons.speed,
+              'Tilt pedals',
+              () => settings.change(
+                  () => settings.gyroDrivingMode = 1 - settings.gyroDrivingMode),
+              active: settings.gyroDrivingMode == 1,
+            ),
           button(
             settings.audioMuted ? Icons.volume_off : Icons.volume_up,
             'Mute PC audio',
