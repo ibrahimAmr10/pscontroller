@@ -332,7 +332,7 @@ final class HapticsManager {
 final class AudioReceiver {
     static let hapticId = 100
     static let frameBytes = 964      // 4 header + 960 PCM (240 frames * 2 ch * 2 bytes)
-    static let maxQueued = 4         // max 4 x 5 ms of audio waiting to be played
+    static let maxQueued = 10         // max 4 x 5 ms of audio waiting to be played
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
