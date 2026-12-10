@@ -38,9 +38,14 @@ class InputEngine extends ChangeNotifier {
   // Visual state read by the painter.
   final Set<String> pressed = <String>{};
   final Map<String, Offset> stickVec = <String, Offset>{};
+  final Map<String, Offset> stickOrigin = <String, Offset>{};
   final Map<String, double> pedalValue = <String, double>{};
   int dpadMask = 0;
   double steering = 0;
+  int _touchL2 = 0, _touchR2 = 0, _tiltL2 = 0, _tiltR2 = 0;
+  bool _suspended = false;
+  double? _pitchBase;
+  double? _lastPitch;
 
   bool get steeringVisible => settings.racingMode && settings.gyroEnabled;
 
@@ -73,6 +78,25 @@ class InputEngine extends ChangeNotifier {
     return best;
   }
 
+  /// Floating stick: own screen half, below L1/R1, inside its zone circle.
+  String? _floatTest(Offset p) {
+    for (final String id in settings.floating.keys) {
+      if (settings.floating[id] != true || !settings.visibleIds.contains(id)) {
+        continue;
+      }
+      final bool left = id == 'stick_l';
+      if (left != (p.dx < _area.width / 2)) continue;
+      final ElementLayout? top = settings.activeLayout[left ? 'l1' : 'r1'];
+      if (top != null && p.dy < top.visualRect(_area, 2.4).bottom) continue;
+      final Offset home =
+          settings.activeLayout[id]!.visualRect(_area, 1.0).center;
+      if ((p - home).distance <= settings.floatZone[id]! * _area.height) {
+        return id;
+      }
+    }
+    return null;
+  }
+
   bool _exclusive(ElementKind kind) =>
       kind == ElementKind.stick ||
       kind == ElementKind.dpad ||
@@ -81,13 +105,15 @@ class InputEngine extends ChangeNotifier {
   // ------------------------------------------------------- pointer events
 
   void onDown(PointerDownEvent e) {
-    final String? id = _hitTest(e.localPosition);
+    final String? id =
+        _hitTest(e.localPosition) ?? _floatTest(e.localPosition);
     if (id == null) return;
     final ElementSpec spec = kSpecs[id]!;
     if (_exclusive(spec.kind) &&
         _bindings.values.any((_Binding b) => b.id == id)) {
       return;
     }
+    if (settings.floating[id] == true) stickOrigin[id] = e.localPosition;
     _bindings[e.pointer] = _Binding(id);
     _update(e, id, down: true);
   }
@@ -133,12 +159,14 @@ class InputEngine extends ChangeNotifier {
       case ElementKind.shoulder:
       case ElementKind.pill:
         state.buttons &= ~spec.bit;
-        if (id == 'l2') state.l2 = 0;
-        if (id == 'r2') state.r2 = 0;
+        if (id == 'l2') _touchL2 = 0;
+        if (id == 'r2') _touchR2 = 0;
+        _mix();
         pressed.remove(id);
         break;
       case ElementKind.stick:
         stickVec[id] = Offset.zero;
+        stickOrigin.remove(id);
         if (id == 'stick_l') {
           if (!(settings.racingMode && settings.gyroEnabled)) {
             state.lx = 0;
@@ -155,12 +183,12 @@ class InputEngine extends ChangeNotifier {
         state.dpad = 0;
         break;
       case ElementKind.pedal:
-        pedalValue[id] = 0;
         if (id == 'pedal_brake') {
-          state.l2 = 0;
+          _touchL2 = 0;
         } else {
-          state.r2 = 0;
+          _touchR2 = 0;
         }
+        _mix();
         _haptic(id, 0, force: true);
         break;
     }
@@ -188,12 +216,13 @@ class InputEngine extends ChangeNotifier {
 
   void _pressButton(ElementSpec spec, PointerEvent e) {
     state.buttons |= spec.bit;
-    if (spec.id == 'l2') state.l2 = 255;
-    if (spec.id == 'r2') state.r2 = 255;
+    if (spec.id == 'l2') _touchL2 = 255;
+    if (spec.id == 'r2') _touchR2 = 255;
+    _mix();
     pressed.add(spec.id);
     if (settings.hapticsEnabled) {
       bridge.tap(
-        _touchIntensity(e),
+        _touchIntensity(e) * settings.hapticOf(spec.id),
         spec.kind == ElementKind.symbol ? 0.7 : 0.5,
       );
     }
@@ -217,7 +246,7 @@ class InputEngine extends ChangeNotifier {
     if (lay == null) return;
     final Rect rect = lay.visualRect(_area, 1.0);
     final double travel = rect.width / 2 * 0.8;
-    Offset v = (pos - rect.center) / travel;
+    Offset v = (pos - (stickOrigin[id] ?? rect.center)) / travel;
     final double len = v.distance;
     if (len > 1.0) v = v / len;
     stickVec[id] = v;
@@ -257,7 +286,7 @@ class InputEngine extends ChangeNotifier {
       dpadMask = mask;
       state.dpad = mask;
       if (mask != 0 && settings.hapticsEnabled) {
-        bridge.tap(0.6, 0.6);
+        bridge.tap(0.6 * settings.hapticOf(id), 0.6);
       }
       _changed();
     }
@@ -273,13 +302,13 @@ class InputEngine extends ChangeNotifier {
     // Finger at the top of the pedal = fully pressed, bottom = released.
     final double v =
         (1.0 - (pos.dy - rect.top) / rect.height).clamp(0.0, 1.0).toDouble();
-    pedalValue[id] = v;
     final int byte = (v * 255).round();
     if (id == 'pedal_brake') {
-      state.l2 = byte;
+      _touchL2 = byte;
     } else {
-      state.r2 = byte;
+      _touchR2 = byte;
     }
+    _mix();
     _haptic(id, v * 0.9);
     _changed();
   }
@@ -300,53 +329,84 @@ class InputEngine extends ChangeNotifier {
   }
 
   void _haptic(String id, double magnitude, {bool force = false}) {
-    if (!settings.hapticsEnabled && !force) return;
+    if (!(settings.hapticsEnabled && settings.analogHaptics) && !force) return;
     final double last = _lastHaptic[id] ?? -1.0;
     if (!force && (magnitude - last).abs() < 0.03) return;
     _lastHaptic[id] = magnitude;
-    bridge.analog(_hapticId(id), magnitude);
+    bridge.analog(_hapticId(id), magnitude * settings.hapticOf(id));
   }
 
   // --------------------------------------------------------------- motion
 
-  /// Gravity angle from CoreMotion. Steering = rotation relative to the angle
-  /// captured when racing mode was enabled (or at the last [recenter]).
-  void onMotionAngle(double angle) {
-    _lastAngle = angle;
-    if (!(settings.racingMode && settings.gyroEnabled)) return;
-    _baseline ??= angle;
-    double d = angle - _baseline!;
-    while (d > math.pi) {
-      d -= 2 * math.pi;
+  /// Highest of touch and tilt wins.
+  void _mix() {
+    state.l2 = math.max(_touchL2, _tiltL2);
+    state.r2 = math.max(_touchR2, _tiltR2);
+    pedalValue['pedal_brake'] = state.l2 / 255;
+    pedalValue['pedal_gas'] = state.r2 / 255;
+  }
+
+  void setSuspended(bool value) {
+    _suspended = value;
+    if (value) releaseAll();
+  }
+
+  void onMotion(({double roll, double pitch}) m) {
+    _lastAngle = m.roll;
+    _lastPitch = m.pitch;
+    if (_suspended || !(settings.racingMode && settings.gyroEnabled)) return;
+    _baseline ??= m.roll;
+    _pitchBase ??= m.pitch;
+    final int oldX = state.lx, oldL = state.l2, oldR = state.r2;
+
+    // Near flat, roll is mostly noise: hold the last steering value.
+    if (m.pitch.abs() < 80 * math.pi / 180) {
+      final double raw = m.roll - _baseline!;
+      final double d = math.atan2(math.sin(raw), math.cos(raw));
+      double v = (d / (math.pi / 4)) * settings.gyroSensitivity;
+      v = v.clamp(-1.0, 1.0).toDouble();
+      steering = v.abs() < settings.deadzone ? 0 : v;
+      state.lx = (steering * 32767).round();
+      state.ly = 0;
     }
-    while (d < -math.pi) {
-      d += 2 * math.pi;
+
+    _tiltL2 = _tiltR2 = 0;
+    if (settings.fullTilt) {
+      final double deg = (m.pitch - _pitchBase!) * 180 / math.pi;
+      final double dz = settings.pedalDeadzone;
+      final double span = math.max(1.0, settings.pedalMaxAngle - dz);
+      final double p = ((deg.abs() - dz) / span * settings.pedalSensitivity)
+          .clamp(0.0, 1.0)
+          .toDouble();
+      if (deg > 0) {
+        _tiltR2 = (p * 255).round();
+      } else {
+        _tiltL2 = (p * 255).round();
+      }
     }
-    const double maxAngle = math.pi / 4; // 45 degrees = full lock at sensitivity 1.0
-    double v = (d / maxAngle) * settings.gyroSensitivity;
-    v = v.clamp(-1.0, 1.0).toDouble();
-    if (v.abs() < settings.deadzone) v = 0;
-    steering = v;
-    state.lx = (v * 32767).round();
-    state.ly = 0;
-    _changed();
+    _mix();
+    if (state.lx != oldX || state.l2 != oldL || state.r2 != oldR) _changed();
   }
 
   void recenter() {
     _baseline = _lastAngle;
+    _pitchBase = _lastPitch;
     steering = 0;
-    if (settings.racingMode && settings.gyroEnabled) {
-      state.lx = 0;
-    }
+    _tiltL2 = _tiltR2 = 0;
+    if (settings.racingMode && settings.gyroEnabled) state.lx = 0;
+    _mix();
     _changed();
   }
 
   void resetMotion() {
     _baseline = null;
+    _pitchBase = null;
     steering = 0;
+    _tiltL2 = _tiltR2 = 0;
     state.lx = 0;
     state.ly = 0;
-    notifyListeners();
+    _mix();
+    _changed();
   }
 
   // ---------------------------------------------------------------- misc
@@ -361,8 +421,10 @@ class InputEngine extends ChangeNotifier {
     _bindings.clear();
     pressed.clear();
     stickVec.clear();
+    stickOrigin.clear();
     pedalValue.clear();
     _lastHaptic.clear();
+    _touchL2 = _touchR2 = _tiltL2 = _tiltR2 = 0;
     dpadMask = 0;
     steering = 0;
     state.reset();

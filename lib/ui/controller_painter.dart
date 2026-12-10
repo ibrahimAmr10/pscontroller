@@ -94,7 +94,9 @@ class ControllerPainter extends CustomPainter {
         _drawDpad(canvas, r, engine?.dpadMask ?? 0);
         break;
       case ElementKind.stick:
-        _drawStick(canvas, r, engine?.stickVec[spec.id] ?? Offset.zero);
+        final Offset? o = engine?.stickOrigin[spec.id];
+        _drawStick(canvas, o == null ? r : r.shift(o - r.center),
+            engine?.stickVec[spec.id] ?? Offset.zero);
         break;
       case ElementKind.symbol:
         _drawRoundButton(canvas, r, _isPressed(spec.id), '');
